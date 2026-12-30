@@ -6,8 +6,10 @@ RUN apt-get update && \
   apt-get install --no-install-recommends --allow-downgrades -y \
   build-essential \
   git \
-  go=1.27.4-3 \
+  go=1.27.5-2 \
   libffi-dev \
+  # ssh and ssh-keyscan for pushing to GitHub (not pulled in by git with --no-install-recommends)
+  openssh-client \
   procps \
   python3-dev \
   python3-pip \

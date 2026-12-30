@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -29,15 +30,20 @@ import (
 	"github.com/cloudflare/cloudflared/tunnelstate"
 )
 
-type tunnelTestFeatures struct{}
-
-func (tunnelTestFeatures) Snapshot() features.FeatureSnapshot {
-	return features.FeatureSnapshot{DatagramVersion: features.DatagramV3}
+type tunnelTestFeatures struct {
+	featuresList []string
 }
 
-type tunnelTestRegistrationServer struct{}
+func (f tunnelTestFeatures) Snapshot() features.FeatureSnapshot {
+	return features.FeatureSnapshot{DatagramVersion: features.DatagramV3, FeaturesList: f.featuresList}
+}
 
-func (tunnelTestRegistrationServer) RegisterConnection(context.Context, pogs.TunnelAuth, uuid.UUID, byte, *pogs.ConnectionOptions) (*pogs.ConnectionDetails, error) {
+type tunnelTestRegistrationServer struct{ registrationErr error }
+
+func (s tunnelTestRegistrationServer) RegisterConnection(context.Context, pogs.TunnelAuth, uuid.UUID, byte, *pogs.ConnectionOptions) (*pogs.ConnectionDetails, error) {
+	if s.registrationErr != nil {
+		return nil, s.registrationErr
+	}
 	return &pogs.ConnectionDetails{UUID: uuid.New(), Location: "test", TunnelIsRemotelyManaged: true}, nil
 }
 
@@ -102,8 +108,17 @@ func TestQUICCloseErrorPreservesUnknownCodes(t *testing.T) {
 func TestServeQUICRegionChange(t *testing.T) {
 	t.Parallel()
 
-	for _, code := range []quic.ApplicationErrorCode{connection.RegionChangeQUICCode, connection.RegionChangeQUICCode + 1} {
-		t.Run(fmt.Sprint(code), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		code        quic.ApplicationErrorCode
+		features    []string
+		wantRestart bool
+	}{
+		{"opted in", connection.RegionChangeQUICCode, []string{features.FeatureTunnelBootstrap}, true},
+		{"disabled by default", connection.RegionChangeQUICCode, nil, false},
+		{"unrelated close", connection.RegionChangeQUICCode + 1, []string{features.FeatureTunnelBootstrap}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -111,11 +126,11 @@ func TestServeQUICRegionChange(t *testing.T) {
 
 			// Use a local QUIC peer that completes registration, then closes with
 			// either the region-change code or an unrelated application error.
-			listener, tlsConfig := newTestQUICRegionChangePeer(t)
+			listener, tlsConfig := newTestQUICPeer(t)
 			connected := signal.New(make(chan struct{}))
 			edgeDone := make(chan error, 1)
 			go func() {
-				edgeDone <- serveTestQUICRegionChangePeer(ctx, listener, code, connected)
+				edgeDone <- serveTestQUICRegionChangePeer(ctx, listener, tc.code, connected)
 			}()
 			defer func() {
 				cancel()
@@ -123,7 +138,7 @@ func TestServeQUICRegionChange(t *testing.T) {
 			}()
 
 			// Disable retries so the result reflects this connection's close code.
-			server := newTestQUICEdgeTunnelServer(t, listener.Addr().String(), tlsConfig)
+			server := newTestQUICEdgeTunnelServer(t, listener.Addr().String(), tlsConfig, tc.features)
 
 			// Expected restarts should not produce the failure logs used for other close codes.
 			var failureLogs atomic.Int32
@@ -140,7 +155,7 @@ func TestServeQUICRegionChange(t *testing.T) {
 
 			// Only the designated code should trigger a group restart. Preserve
 			// unrelated peer errors so ordinary retry and fallback still apply.
-			if code == connection.RegionChangeQUICCode {
+			if tc.wantRestart {
 				require.ErrorIs(t, err, connection.ErrRegionChanged)
 				require.Zero(t, failureLogs.Load(), "a requested region change must not be logged as a connection failure")
 			} else {
@@ -148,14 +163,64 @@ func TestServeQUICRegionChange(t *testing.T) {
 				appErr, ok := errors.AsType[*quic.ApplicationError](err)
 				require.True(t, ok, "expected wrapped application error, got %v", err)
 				require.True(t, appErr.Remote)
-				require.Equal(t, code, appErr.ErrorCode)
-				require.Positive(t, failureLogs.Load(), "unrelated connection failures must still be logged")
+				require.Equal(t, tc.code, appErr.ErrorCode)
+				require.Positive(t, failureLogs.Load(), "ordinary connection failures must still be logged")
 			}
 		})
 	}
 }
 
-func newTestQUICRegionChangePeer(t *testing.T) (*quic.Listener, *tls.Config) {
+func TestQUICRegistrationRateLimitExceeded(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	listener, tlsConfig := newTestQUICPeer(t)
+	edgeDone := make(chan struct{})
+	go func() {
+		defer close(edgeDone)
+		conn, err := listener.Accept(ctx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		stream, err := conn.AcceptStream(ctx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		server := tunnelrpc.NewRegistrationServer(tunnelTestRegistrationServer{registrationErr: errors.New("RateLimitExceeded")})
+		// The client closes the RPC stream after reading the rejection.
+		_ = server.Serve(ctx, stream)
+	}()
+	defer func() {
+		cancel()
+		<-edgeDone
+	}()
+
+	server := newTestQUICEdgeTunnelServer(t, listener.Addr().String(), tlsConfig, nil)
+	var logs bytes.Buffer
+	log := zerolog.New(zerolog.SyncWriter(&logs))
+	server.config.Log = &log
+	server.connAwareLogger = server.connAwareLogger.ReplaceLogger(&log)
+	connected := signal.New(make(chan struct{}))
+	fallback := &protocolFallback{retry.NewBackoff(1, time.Minute, false), connection.QUIC, false}
+	err := server.Serve(ctx, 0, fallback, connected)
+
+	require.ErrorIs(t, err, connection.ErrRateLimitExceeded)
+	var registrationErr connection.ServerRegisterTunnelError
+	require.ErrorAs(t, err, &registrationErr)
+	require.True(t, registrationErr.Permanent, "rate-limited registrations must not be retried")
+	require.NoError(t, ctx.Err(), "the rejection should return without waiting for retry backoff")
+	require.NotContains(t, logs.String(), "Retrying connection")
+	require.Contains(t, logs.String(), "Register tunnel error from server side")
+	require.Contains(t, logs.String(), "RateLimitExceeded: tunnel connection limit exceeded")
+	select {
+	case <-connected.Wait():
+		t.Fatal("rejected registration must not signal that the connection is ready")
+	default:
+	}
+}
+
+func newTestQUICPeer(t *testing.T) (*quic.Listener, *tls.Config) {
 	t.Helper()
 
 	certServer := httptest.NewTLSServer(nil)
@@ -206,7 +271,7 @@ func serveTestQUICRegionChangePeer(ctx context.Context, listener *quic.Listener,
 	return err
 }
 
-func newTestQUICEdgeTunnelServer(t *testing.T, address string, tlsConfig *tls.Config) *EdgeTunnelServer {
+func newTestQUICEdgeTunnelServer(t *testing.T, address string, tlsConfig *tls.Config, featureList []string) *EdgeTunnelServer {
 	t.Helper()
 
 	log := zerolog.Nop()
@@ -220,7 +285,7 @@ func newTestQUICEdgeTunnelServer(t *testing.T, address string, tlsConfig *tls.Co
 	require.NoError(t, err)
 	addr.UDP.IP = addr.UDP.IP.To4()
 
-	clientConfig, err := client.NewConfig("test", "test", tunnelTestFeatures{})
+	clientConfig, err := client.NewConfig("test", "test", tunnelTestFeatures{featuresList: featureList})
 	require.NoError(t, err)
 
 	return &EdgeTunnelServer{
